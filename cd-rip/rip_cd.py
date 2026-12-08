@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Rip an audio CD to FLAC, tag it from MusicBrainz and file it into the music library.
 
-Pipeline:
-  1. make sure the SMB library share is mounted
-  2. unmount the disc (macOS auto-mounts it, which blocks raw access)
-  3. read the TOC, compute the MusicBrainz disc ID and look up matching releases
-  4. rip every track with cd-paranoia (secure mode) and encode to FLAC in parallel
-  5. `beet import` with the disc-ID matches: full tags, embedded front cover, files
-     moved to  <Artist>/<Album> (<Year>)/<Artist> - <Album> - NN - <Title>.flac
+Pipeline (everything is local until the final copy, so a flaky share cannot corrupt a rip):
+  1. unmount the disc (macOS auto-mounts it, which blocks raw access)
+  2. read the TOC, compute the MusicBrainz disc ID and look up matching releases
+  3. rip every track with cd-paranoia (secure mode) and encode to FLAC in parallel
+  4. seed basic tags from the matched release, then `beet import` into a local staging
+     library: full tags, embedded front cover, files named
+     <Artist>/<Album> (<Year>)/<Artist> - <Album> - NN - <Title>.flac
+  5. verify every FLAC, then copy the album to the library (mounting the SMB share if
+     needed), checking each file's SHA-256 after the copy and retrying on mismatch
 
 Requires: brew install beets flac libcdio-paranoia
 """
@@ -36,6 +38,7 @@ SMB_URL = os.environ.get("CDRIP_SMB_URL")  # e.g. smb://nas.local/Media
 DEFAULT_LIBRARY = Path(os.environ.get("CDRIP_LIBRARY", "/Volumes/Media/library/music"))
 MB_WS = "https://musicbrainz.org/ws/2"
 USER_AGENT = "cd-rip-script/1.0 (personal use)"
+STAGING_ROOT = Path.home() / ".local/share/cd-rip/staging"
 
 
 def log(msg: str) -> None:
@@ -93,6 +96,53 @@ def mb_disc_id(tracks: list[tuple[int, int]]) -> tuple[str, str]:
     disc_id = digest.replace("+", ".").replace("/", "_").replace("=", "-")
     toc = "+".join(map(str, [1, len(tracks), leadout, *offsets]))
     return disc_id, toc
+
+
+def mb_get(url: str) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code not in (502, 503) or attempt == 4:
+                raise
+        time.sleep(2 * (attempt + 1))
+    raise RuntimeError("unreachable")
+
+
+def credit(ac: list[dict]) -> str:
+    return "".join(c.get("name", "") + c.get("joinphrase", "") for c in ac)
+
+
+def pretag(flacs: list[Path], release_id: str, disc_id: str) -> None:
+    """Write basic tags from the disc-ID-matched release.
+
+    Untagged files give beets a large match distance even for the exact release, so quiet
+    mode would skip them; seeding artist/album/title makes the match strong.
+    """
+    rel = mb_get(f"{MB_WS}/release/{release_id}?inc=recordings+artist-credits+discids&fmt=json")
+    media = rel.get("media", [])
+    medium = next((m for m in media if any(d["id"] == disc_id for d in m.get("discs", []))), None)
+    medium = medium or next((m for m in media if len(m.get("tracks", [])) == len(flacs)), None)
+    if not medium:
+        print("   could not find the matching medium; leaving files untagged for beets")
+        return
+    albumartist = credit(rel.get("artist-credit", []))
+    for flac, track in zip(sorted(flacs), medium["tracks"]):
+        tags = {
+            "ALBUM": rel["title"],
+            "ALBUMARTIST": albumartist,
+            "ARTIST": credit(track.get("artist-credit", [])) or albumartist,
+            "TITLE": track["title"],
+            "TRACKNUMBER": str(track["position"]),
+            "TRACKTOTAL": str(len(medium["tracks"])),
+            "DISCNUMBER": str(medium.get("position", 1)),
+        }
+        cmd = ["metaflac", *(f"--remove-tag={k}" for k in tags)]
+        cmd += [f"--set-tag={k}={v}" for k, v in tags.items()]
+        run([*cmd, str(flac)])
+    log(f"Pre-tagged {len(flacs)} files from {rel['title']} [{release_id}]")
 
 
 def lookup_releases(disc_id: str, toc: str) -> list[dict]:
@@ -159,16 +209,67 @@ def rip(device: str, n_tracks: int, workdir: Path) -> list[Path]:
 # ---------------------------------------------------------------- beets
 
 
-def beets_import(workdir: Path, library: Path, release_ids: list[str], interactive: bool) -> None:
+def beets_import(rip_dir: Path, staged_lib: Path, db: Path, library: Path,
+                 release_ids: list[str], interactive: bool) -> None:
+    """Tag, fetch art and rename into a *local* staging library."""
+    # artistdir (inline field) looks at the real library to reuse existing artist folders
     env = {**os.environ, "CDRIP_LIBRARY": str(library)}
-    cmd = ["beet", "-c", str(BEETS_CONFIG), "-d", str(library), "import"]
+    cmd = ["beet", "-c", str(BEETS_CONFIG), "-l", str(db), "-d", str(staged_lib), "import"]
     if not interactive:
         cmd.append("-q")
     for rid in release_ids:
         cmd += ["-S", rid]
-    cmd.append(str(workdir))
+    cmd.append(str(rip_dir))
     log("Tagging with beets: " + " ".join(cmd))
     run(cmd, env=env)
+
+
+# ---------------------------------------------------------------- verify / publish
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_flacs(files: list[Path]) -> None:
+    log(f"Verifying {len(files)} FLAC files")
+    bad = [f for f in files if subprocess.run(["flac", "-t", "-s", str(f)],
+                                              capture_output=True).returncode != 0]
+    if bad:
+        raise SystemExit("FLAC verification failed: " + ", ".join(f.name for f in bad))
+
+
+def publish(staged_lib: Path, library: Path, replace: bool) -> list[Path]:
+    """Copy the finished album to the library, checksum-verified, retrying flaky writes."""
+    files = sorted(p for p in staged_lib.rglob("*") if p.is_file())
+    pairs = [(src, library / src.relative_to(staged_lib)) for src in files]
+    existing = [dest for _, dest in pairs if dest.exists()]
+    if existing and not replace:
+        raise SystemExit(f"{existing[0].parent} already has {len(existing)} of these files; "
+                         "re-run with --replace to overwrite")
+    log(f"Copying {len(pairs)} files to {library}")
+    for src, dest in pairs:
+        want = sha256(src)
+        part = dest.with_name(f".{dest.name}.part")
+        for attempt in range(1, 6):
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, part)
+                if sha256(part) == want:
+                    part.replace(dest)
+                    break
+                print(f"   checksum mismatch on {dest.name} (attempt {attempt})")
+            except OSError as e:
+                print(f"   copy of {dest.name} failed (attempt {attempt}): {e}")
+            time.sleep(2 * attempt)
+        else:
+            part.unlink(missing_ok=True)
+            raise SystemExit(f"could not copy {src} to the library")
+    return [dest for _, dest in pairs]
 
 
 # ---------------------------------------------------------------- main
@@ -184,14 +285,21 @@ def main() -> None:
     ap.add_argument("--release", action="append", default=[], help="force a MusicBrainz release ID")
     ap.add_argument("-i", "--interactive", action="store_true",
                     help="let beets ask when the match is not certain (default: quiet, skip unsure)")
+    ap.add_argument("--replace", action="store_true",
+                    help="overwrite files that already exist in the library")
     ap.add_argument("--eject", action="store_true", help="eject the disc when done")
+    ap.add_argument("--from-dir", type=Path,
+                    help="skip ripping; tag and import FLACs already ripped from the inserted disc")
     args = ap.parse_args()
 
-    for tool in ("cd-paranoia", "flac", "beet"):
+    for tool in ("cd-paranoia", "flac", "metaflac", "beet"):
         if not shutil.which(tool):
             sys.exit(f"{tool} not found — brew install beets flac libcdio-paranoia")
 
-    ensure_share(args.library, args.smb_url)
+    try:  # mounted early only so beets can match existing artist-folder spelling
+        ensure_share(args.library, args.smb_url)
+    except SystemExit:
+        print("   library not reachable yet; will retry before copying")
     device = args.device or find_device()
     subprocess.run(["diskutil", "unmountDisk", device], capture_output=True)
 
@@ -208,18 +316,47 @@ def main() -> None:
         if not releases:
             print("   no disc-ID match; beets will search by track lengths/names")
 
-    staging_root = Path(tempfile.mkdtemp(prefix="cdrip-"))
-    workdir = staging_root / disc_id
-    workdir.mkdir()
-    rip(device, len(tracks), workdir)
-    beets_import(workdir, args.library, release_ids, args.interactive)
+    # Everything up to the final copy happens on local disk; the share is only written once.
+    staging = STAGING_ROOT / disc_id
+    rip_dir, staged_lib = staging / "rip", staging / "library"
+    if args.from_dir:
+        sources = sorted(args.from_dir.glob("*.flac"))
+        if len(sources) != len(tracks):
+            sys.exit(f"{args.from_dir} has {len(sources)} FLACs but the disc has {len(tracks)} tracks")
+        # copy aside first: --from-dir may point inside the staging folder we reset below
+        held = Path(tempfile.mkdtemp(prefix="cdrip-"))
+        sources = [Path(shutil.copy2(f, held / f.name)) for f in sources]
+        shutil.rmtree(staging, ignore_errors=True)
+        rip_dir.mkdir(parents=True)
+        flacs = [Path(shutil.move(f, rip_dir / f.name)) for f in sources]
+        held.rmdir()
+    else:
+        shutil.rmtree(staging, ignore_errors=True)
+        rip_dir.mkdir(parents=True)
+        flacs = rip(device, len(tracks), rip_dir)
+    verify_flacs(flacs)
 
-    leftovers = list(workdir.glob("*.flac"))
-    if leftovers:
-        sys.exit(f"beets did not import the album; untagged FLACs kept in {workdir}\n"
-                 f"Re-run tagging with: beet -c {BEETS_CONFIG} import {workdir}")
-    shutil.rmtree(staging_root, ignore_errors=True)
-    log("Done")
+    if release_ids:
+        try:
+            pretag(flacs, release_ids[0], disc_id)
+        except (urllib.error.URLError, KeyError) as e:
+            print(f"   pre-tagging failed ({e}); beets will match on its own")
+    beets_import(rip_dir, staged_lib, staging / "beets.db", args.library,
+                 release_ids, args.interactive)
+
+    if list(rip_dir.glob("*.flac")):
+        sys.exit(f"beets did not tag the album; ripped FLACs kept in {rip_dir}\n"
+                 f"Retry with: {sys.argv[0]} --from-dir {rip_dir} -i")
+    staged = sorted(staged_lib.rglob("*.flac"))
+    verify_flacs(staged)
+
+    ensure_share(args.library, args.smb_url)
+    try:
+        published = publish(staged_lib, args.library, args.replace)
+    except SystemExit as e:
+        sys.exit(f"{e}\nTagged album kept in {staged_lib}")
+    shutil.rmtree(staging, ignore_errors=True)
+    log(f"Done: {published[0].parent}")
     if args.eject:
         subprocess.run(["drutil", "eject"])
 

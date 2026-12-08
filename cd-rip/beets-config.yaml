@@ -1,5 +1,5 @@
-# beets config used by rip_cd.py (library directory is passed with -d).
-library: ~/.local/share/cd-rip/beets.db
+# beets config used by rip_cd.py.
+# library db and directory are passed per run by rip_cd.py (-l / -d)
 
 plugins: musicbrainz fetchart embedart inline
 
