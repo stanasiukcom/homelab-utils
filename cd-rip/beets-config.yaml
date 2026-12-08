@@ -1,0 +1,42 @@
+# beets config used by rip_cd.py (library directory is passed with -d).
+library: ~/.local/share/cd-rip/beets.db
+
+plugins: musicbrainz fetchart embedart inline
+
+import:
+  move: yes            # move from the staging dir into the library
+  write: yes
+  resume: no
+  quiet_fallback: skip # in quiet mode, never file an uncertain match
+  duplicate_action: skip
+  log: ~/.local/share/cd-rip/import.log
+
+# Reuse an existing artist folder whose name differs only in case
+# (e.g. "twenty one pilots" vs MusicBrainz's "Twenty One Pilots").
+item_fields:
+  artistdir: |
+    import os
+    root = os.environ.get('CDRIP_LIBRARY', '')
+    name = albumartist or artist
+    try:
+        for d in os.listdir(root):
+            if d.casefold() == name.casefold():
+                return d
+    except OSError:
+        pass
+    return name
+
+paths:
+  default: $artistdir/$album ($year)/$artistdir - $album - $track - $title
+  comp: Various Artists/$album ($year)/Various Artists - $album - $track - $artist - $title
+
+per_disc_numbering: yes
+
+fetchart:
+  auto: yes
+  sources: [coverart, itunes, amazon, albumart]
+  cautious: no
+
+embedart:
+  auto: yes
+  remove_art_file: yes # library keeps covers embedded only
