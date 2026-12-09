@@ -493,8 +493,9 @@ def main() -> None:
                  release_ids, args.interactive, audio_discs, one_of_many)
 
     if list(rip_dir.glob("*.flac")):
+        script = f"py {sys.argv[0]}" if IS_WIN else sys.argv[0]  # .py files may not run directly
         sys.exit(f"beets did not tag the album; ripped FLACs kept in {rip_dir}\n"
-                 f"Retry with: {sys.argv[0]} --from-dir {rip_dir} -i")
+                 f"Retry with: {script} --from-dir {rip_dir} -i")
     staged = sorted(staged_lib.rglob("*.flac"))
     verify_flacs(staged)
 
