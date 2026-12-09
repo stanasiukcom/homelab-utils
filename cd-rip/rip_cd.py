@@ -194,8 +194,9 @@ def length_diff(medium: dict, tracks: list[tuple[int, int]]) -> float | None:
     mb_tracks = medium.get("tracks", [])
     if len(mb_tracks) != len(tracks):
         return None
-    pairs = [(t["length"] / 1000, sectors / 75)
-             for t, (_, sectors) in zip(mb_tracks, tracks) if t.get("length")]
+    # some releases only have lengths on the recordings, not on the tracks
+    lengths = [t.get("length") or (t.get("recording") or {}).get("length") for t in mb_tracks]
+    pairs = [(ms / 1000, sectors / 75) for ms, (_, sectors) in zip(lengths, tracks) if ms]
     return sum(abs(a - b) for a, b in pairs) / len(pairs) if pairs else None
 
 
@@ -227,20 +228,28 @@ def rank_releases(releases: list[dict], disc_id: str,
     return fitting or releases
 
 
+# Media formats beets is told to ignore (beets-config.yaml, match.ignored_media)
+VIDEO_MEDIA = {"DVD", "DVD-Video", "Blu-ray", "HD-DVD", "VHS", "VCD", "SVCD"}
+
+
 def pretag(flacs: list[Path], release_id: str, disc_id: str,
-           tracks: list[tuple[int, int]]) -> None:
+           tracks: list[tuple[int, int]]) -> tuple[int, bool]:
     """Write basic tags from the matched release.
 
     Untagged files give beets a large match distance even for the exact release, so quiet
     mode would skip them; seeding artist/album/title makes the match strong.
+    Returns the number of audio discs in the release (0: unknown) and whether this disc is
+    reliably one of several of them.
     """
     rel = mb_get(f"{MB_WS}/release/{release_id}?inc=recordings+artist-credits+discids&fmt=json")
     medium, diff = pick_medium(rel, disc_id, tracks)
     if not medium:
         print("   could not find the matching medium; leaving files untagged for beets")
-        return
-    if diff is not None and diff > LENGTH_TOLERANCE_S:
+        return 0, False
+    fits = diff is not None and diff <= LENGTH_TOLERANCE_S
+    if diff is not None and not fits:
         print(f"   warning: track lengths differ from {rel['title']} by {diff:.0f} s on average")
+    audio_discs = [m for m in rel.get("media", []) if m.get("format") not in VIDEO_MEDIA]
     albumartist = credit(rel.get("artist-credit", []))
     for flac, track in zip(sorted(flacs), medium["tracks"]):
         tags = {
@@ -255,7 +264,9 @@ def pretag(flacs: list[Path], release_id: str, disc_id: str,
         cmd = ["metaflac", *(f"--remove-tag={k}" for k in tags)]
         cmd += [f"--set-tag={k}={v}" for k, v in tags.items()]
         run([*cmd, str(flac)])
-    log(f"Pre-tagged {len(flacs)} files from {rel['title']} [{release_id}]")
+    disc = f" (disc {medium.get('position', 1)} of {len(audio_discs)})" if len(audio_discs) > 1 else ""
+    log(f"Pre-tagged {len(flacs)} files from {rel['title']}{disc} [{release_id}]")
+    return len(audio_discs), fits and len(audio_discs) > 1
 
 
 def lookup_releases(disc_id: str, toc: str) -> list[dict]:
@@ -324,13 +335,29 @@ def rip(device: str, n_tracks: int, workdir: Path) -> list[Path]:
 
 
 def beets_import(rip_dir: Path, staged_lib: Path, db: Path, library: Path,
-                 release_ids: list[str], interactive: bool) -> None:
-    """Tag, fetch art and rename into a *local* staging library."""
+                 release_ids: list[str], interactive: bool, audio_discs: int = 0,
+                 one_of_many: bool = False) -> None:
+    """Tag, fetch art and rename into a *local* staging library.
+
+    audio_discs: audio discs in the release; set as disctotal, which beets would otherwise
+    count with the DVD of a CD+DVD release (and file the CD in a "CD1" folder).
+    one_of_many: the disc is one disc of a multi-disc release, so the tracks of the other
+    discs must not count as missing (otherwise quiet mode skips even the right release).
+    """
     # artistdir (inline field) looks at the real library to reuse existing artist folders
     env = {**os.environ, "CDRIP_LIBRARY": str(library)}
-    cmd = [*BEET, "-c", str(BEETS_CONFIG), "-l", str(db), "-d", str(staged_lib), "import"]
+    config = BEETS_CONFIG
+    if one_of_many:
+        text = BEETS_CONFIG.read_text(encoding="utf-8")
+        if "missing_tracks: 0.9" in text:
+            config = db.parent / "beets-config.yaml"
+            config.write_text(text.replace("missing_tracks: 0.9", "missing_tracks: 0.0"),
+                              encoding="utf-8")
+    cmd = [*BEET, "-c", str(config), "-l", str(db), "-d", str(staged_lib), "import"]
     if not interactive:
         cmd.append("-q")
+    if audio_discs:
+        cmd += ["--set", f"disctotal={audio_discs}"]
     for rid in release_ids:
         cmd += ["-S", rid]
     cmd.append(str(rip_dir))
@@ -456,13 +483,14 @@ def main() -> None:
         flacs = rip(device, len(tracks), rip_dir)
     verify_flacs(flacs)
 
+    audio_discs, one_of_many = 0, False
     if release_ids:
         try:
-            pretag(flacs, release_ids[0], disc_id, tracks)
+            audio_discs, one_of_many = pretag(flacs, release_ids[0], disc_id, tracks)
         except (urllib.error.URLError, KeyError) as e:
             print(f"   pre-tagging failed ({e}); beets will match on its own")
     beets_import(rip_dir, staged_lib, staging / "beets.db", args.library,
-                 release_ids, args.interactive)
+                 release_ids, args.interactive, audio_discs, one_of_many)
 
     if list(rip_dir.glob("*.flac")):
         sys.exit(f"beets did not tag the album; ripped FLACs kept in {rip_dir}\n"
