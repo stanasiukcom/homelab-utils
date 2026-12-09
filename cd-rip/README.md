@@ -7,14 +7,16 @@ and move it into a music library as:
 <Artist>/<Album> (<Year>)/<Artist> - <Album> - NN - <Title>.flac
 ```
 
-macOS only (uses `drutil`, `diskutil` and `osascript`).
+Runs on macOS, Windows and Linux. On macOS the disc is found with `drutil` and the share is
+mounted with `osascript`; on Windows the drive letter comes from PowerShell and the library can
+be a UNC path (`\\nas\Media\library\music`), on Linux the drive is `/dev/cdrom` or `/dev/sr0`.
 
 ## How it works
 
 Everything happens on local disk until the very last step, so a slow or flaky network
 share can never corrupt a rip or leave a half-tagged album behind.
 
-1. Unmounts the disc so it can be read raw.
+1. Unmounts the disc so it can be read raw (macOS only).
 2. Reads the TOC, computes the MusicBrainz disc ID and looks up the exact release(s).
 3. Rips each track with `cd-paranoia` (secure mode, never skips bad sectors) and encodes
    it to FLAC (`-8 --verify`) in parallel with the next track's rip.
@@ -30,9 +32,22 @@ successful copy; on any failure it is kept and the script prints how to resume.
 
 ## Install
 
+macOS:
+
 ```sh
 brew install beets flac libcdio-paranoia
 ```
+
+Windows (PowerShell; [MSYS2](https://www.msys2.org) provides `cd-paranoia` and `flac`):
+
+```powershell
+winget install MSYS2.MSYS2
+C:\msys64\usr\bin\bash.exe -lc "pacman -S --noconfirm mingw-w64-ucrt-x86_64-libcdio-paranoia mingw-w64-ucrt-x86_64-flac"
+py -m pip install beets
+```
+
+The script finds the tools in `C:\msys64\ucrt64\bin` without touching `PATH` (another folder:
+`CDRIP_MSYS2_BIN`) and runs beets as `py -m beets` when `beet.exe` is not on `PATH`.
 
 ## Usage
 
@@ -53,6 +68,7 @@ tag them interactively.
 
 ## Limitations
 
+- Windows: paths longer than 260 characters fail unless long paths are enabled in Windows.
 - Multi-disc releases get no disc number in the path, so the discs share one folder.
 - On enhanced CDs (with a data track) the disc ID can miss; beets then falls back to
   matching by track lengths and names.
