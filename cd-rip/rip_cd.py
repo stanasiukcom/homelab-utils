@@ -183,19 +183,64 @@ def credit(ac: list[dict]) -> str:
     return "".join(c.get("name", "") + c.get("joinphrase", "") for c in ac)
 
 
-def pretag(flacs: list[Path], release_id: str, disc_id: str) -> None:
-    """Write basic tags from the disc-ID-matched release.
+# A release whose track lengths are on average further than this from the disc's TOC is
+# a different album, even when MusicBrainz returns it for the disc (fuzzy TOC lookups and
+# wrongly attached disc IDs both happen).
+LENGTH_TOLERANCE_S = 3.0
+
+
+def length_diff(medium: dict, tracks: list[tuple[int, int]]) -> float | None:
+    """Mean difference in seconds between a medium's track lengths and the TOC (None: unknown)."""
+    mb_tracks = medium.get("tracks", [])
+    if len(mb_tracks) != len(tracks):
+        return None
+    pairs = [(t["length"] / 1000, sectors / 75)
+             for t, (_, sectors) in zip(mb_tracks, tracks) if t.get("length")]
+    return sum(abs(a - b) for a, b in pairs) / len(pairs) if pairs else None
+
+
+def pick_medium(rel: dict, disc_id: str,
+                tracks: list[tuple[int, int]]) -> tuple[dict | None, float | None]:
+    """The medium of `rel` this disc is: the one carrying its disc ID, else the one whose track
+    lengths fit the TOC best (discs of one release often have the same number of tracks)."""
+    media = [m for m in rel.get("media", []) if len(m.get("tracks", [])) == len(tracks)]
+    for m in media:
+        if any(d["id"] == disc_id for d in m.get("discs", [])):
+            return m, length_diff(m, tracks)
+    scored = [(length_diff(m, tracks), m) for m in media]
+    scored.sort(key=lambda x: (x[0] is None, x[0] or 0.0))
+    return (scored[0][1], scored[0][0]) if scored else (None, None)
+
+
+def rank_releases(releases: list[dict], disc_id: str,
+                  tracks: list[tuple[int, int]]) -> list[dict]:
+    """Order releases by how well their track lengths fit the disc and drop the ones that do
+    not fit at all, as long as at least one does."""
+    for rel in releases:
+        _, rel["_diff"] = pick_medium(rel, disc_id, tracks)
+    releases = sorted(releases, key=lambda r: (r["_diff"] is None, r["_diff"] or 0.0))
+    fitting = [r for r in releases if r["_diff"] is not None and r["_diff"] <= LENGTH_TOLERANCE_S]
+    for rel in releases:
+        if rel not in fitting:
+            note = "track lengths unknown" if rel["_diff"] is None else "track lengths do not match"
+            print(f"   {'skipping' if fitting else 'warning'}: {describe(rel)} ({note})")
+    return fitting or releases
+
+
+def pretag(flacs: list[Path], release_id: str, disc_id: str,
+           tracks: list[tuple[int, int]]) -> None:
+    """Write basic tags from the matched release.
 
     Untagged files give beets a large match distance even for the exact release, so quiet
     mode would skip them; seeding artist/album/title makes the match strong.
     """
     rel = mb_get(f"{MB_WS}/release/{release_id}?inc=recordings+artist-credits+discids&fmt=json")
-    media = rel.get("media", [])
-    medium = next((m for m in media if any(d["id"] == disc_id for d in m.get("discs", []))), None)
-    medium = medium or next((m for m in media if len(m.get("tracks", [])) == len(flacs)), None)
+    medium, diff = pick_medium(rel, disc_id, tracks)
     if not medium:
         print("   could not find the matching medium; leaving files untagged for beets")
         return
+    if diff is not None and diff > LENGTH_TOLERANCE_S:
+        print(f"   warning: track lengths differ from {rel['title']} by {diff:.0f} s on average")
     albumartist = credit(rel.get("artist-credit", []))
     for flac, track in zip(sorted(flacs), medium["tracks"]):
         tags = {
@@ -214,7 +259,7 @@ def pretag(flacs: list[Path], release_id: str, disc_id: str) -> None:
 
 
 def lookup_releases(disc_id: str, toc: str) -> list[dict]:
-    url = f"{MB_WS}/discid/{disc_id}?toc={toc}&cdstubs=no&inc=artist-credits&fmt=json"
+    url = f"{MB_WS}/discid/{disc_id}?toc={toc}&cdstubs=no&inc=artist-credits+recordings&fmt=json"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     for attempt in range(5):
         try:
@@ -237,9 +282,10 @@ def describe(rel: dict) -> str:
     artist = "".join(
         c.get("name", "") + c.get("joinphrase", "") for c in rel.get("artist-credit", [])
     )
+    fit = f", ±{rel['_diff']:.1f} s" if rel.get("_diff") is not None else ""
     return (
         f"{artist} — {rel.get('title')} ({rel.get('date', '?')}, "
-        f"{rel.get('country', '?')}) [{rel['id']}]"
+        f"{rel.get('country', '?')}{fit}) [{rel['id']}]"
     )
 
 
@@ -383,7 +429,7 @@ def main() -> None:
 
     release_ids = args.release
     if not release_ids:
-        releases = lookup_releases(disc_id, toc)
+        releases = rank_releases(lookup_releases(disc_id, toc), disc_id, tracks)
         for rel in releases:
             print("   " + describe(rel))
         release_ids = [r["id"] for r in releases]
@@ -412,7 +458,7 @@ def main() -> None:
 
     if release_ids:
         try:
-            pretag(flacs, release_ids[0], disc_id)
+            pretag(flacs, release_ids[0], disc_id, tracks)
         except (urllib.error.URLError, KeyError) as e:
             print(f"   pre-tagging failed ({e}); beets will match on its own")
     beets_import(rip_dir, staged_lib, staging / "beets.db", args.library,
