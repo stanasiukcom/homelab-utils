@@ -1,0 +1,14 @@
+[Unit]
+Description=signal-cli daemon (HTTP mode, for Hermes Signal gateway)
+After=network-online.target
+
+[Service]
+# Adjust PATH to wherever the JRE lives (mise/temurin shown here)
+Environment=PATH=/home/USER/.local/share/mise/installs/java/temurin-25/bin:/home/USER/.local/bin:/usr/bin:/bin
+# REPLACE_NUM = account in E.164 format; keep the filled-in unit private
+ExecStart=/home/USER/.local/bin/signal-cli -a REPLACE_NUM daemon --http 127.0.0.1:8080
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
