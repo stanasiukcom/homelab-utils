@@ -11,6 +11,14 @@ import:
   duplicate_action: skip
   log: ~/.local/share/cd-rip/import.log
 
+match:
+  # discs of a CD+DVD release: the video tracks are not on the CD, so do not count them missing
+  ignored_media: [DVD, DVD-Video, Blu-ray, HD-DVD, VHS, VCD, SVCD]
+  distance_weights:
+    # beets' default; rip_cd.py lowers it to 0 for one disc of a multi-disc release
+    # (matched by disc ID or track lengths), so the other discs do not count as missing
+    missing_tracks: 0.9
+
 # Reuse an existing artist folder whose name differs only in case
 # (e.g. "twenty one pilots" vs MusicBrainz's "Twenty One Pilots").
 item_fields:
@@ -25,10 +33,16 @@ item_fields:
     except OSError:
         pass
     return name
+  # multi-disc releases get a folder per disc ("CD2 - Elektrycznie"): discs of one release
+  # often repeat track titles, so without it their files would collide
+  multidisc: |
+    return "1" if (disctotal or 1) > 1 else ""
+  discdir: |
+    return f"CD{disc}" + (f" - {disctitle}" if disctitle else "")
 
 paths:
-  default: $artistdir/$album ($year)/$artistdir - $album - $track - $title
-  comp: Various Artists/$album ($year)/Various Artists - $album - $track - $artist - $title
+  default: $artistdir/$album ($year)/%if{$multidisc,$discdir/}$artistdir - $album - $track - $title
+  comp: Various Artists/$album ($year)/%if{$multidisc,$discdir/}Various Artists - $album - $track - $artist - $title
 
 per_disc_numbering: yes
 
