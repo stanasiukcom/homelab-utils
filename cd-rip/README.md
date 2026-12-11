@@ -23,8 +23,11 @@ share can never corrupt a rip or leave a half-tagged album behind.
 2. Reads the TOC, computes the MusicBrainz disc ID and looks up the exact release(s).
    Releases whose track lengths do not fit the disc are dropped: the lookup is fuzzy and disc
    IDs are sometimes attached to the wrong album.
-3. Rips each track with `cd-paranoia` (secure mode, never skips bad sectors) and encodes
-   it to FLAC (`-8 --verify`) in parallel with the next track's rip.
+3. Rips each track with `cd-paranoia` in secure mode: it aborts rather than write imperfect
+   data, with capped retries and a time limit so it can never loop forever on one spot. A
+   failed track is ripped again from scratch, up to 3 times; only then does a last run accept
+   a best-effort read, with a loud warning. Each track is encoded to FLAC (`-8 --verify`)
+   while the next one rips.
 4. Seeds basic tags from the disc-ID match (untagged files otherwise score too far from
    even the right release for beets' quiet mode), then runs `beet import` into a local
    staging library: full tags, embedded cover art, final file names. An existing artist

@@ -310,25 +310,58 @@ def encode(wav: Path) -> Path:
     return flac
 
 
-def rip(device: str, n_tracks: int, workdir: Path) -> list[Path]:
-    futures = []
+SECURE_ATTEMPTS = 3   # fresh cd-paranoia runs per track that must read it perfectly
+RETRIES = 20          # paranoia retries without progress before it gives up on a spot
+
+
+def rip_track(device: str, n: int, sectors: int, wav: Path, secure: bool) -> str | None:
+    """Rip one track; return None on success, else a short reason.
+
+    A plain `-z` retries forever, and cd-paranoia can get stuck re-reading a spot it
+    would read fine in a fresh run, so retries are capped and every run has a time limit.
+    In secure mode `-X` aborts instead of writing imperfect data.
+    """
+    expected = 44 + sectors * 2352                 # WAV header + raw CD-DA
+    seconds = sectors / 75
+    cmd = ["cd-paranoia", "-d", device, "-w", f"-z={RETRIES}"]
+    if secure:
+        cmd.append("-X")
+    wav.unlink(missing_ok=True)
+    try:
+        res = subprocess.run([*cmd, str(n), str(wav)], stderr=subprocess.PIPE, text=True,
+                             timeout=max(300, 1.5 * seconds))
+    except subprocess.TimeoutExpired:
+        return "timed out"
+    if res.returncode != 0:
+        return f"exit {res.returncode}: {res.stderr.strip().splitlines()[-1:]}"
+    if not wav.exists() or wav.stat().st_size != expected:
+        return "incomplete output (unreadable sectors)"
+    return None
+
+
+def rip(device: str, tracks: list[tuple[int, int]], workdir: Path) -> list[Path]:
+    futures, imperfect = [], []
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
-        for n in range(1, n_tracks + 1):
-            log(f"Ripping track {n}/{n_tracks}")
+        for n, (_, sectors) in enumerate(tracks, 1):
+            log(f"Ripping track {n}/{len(tracks)}")
             wav = workdir / f"{n:02d}.wav"
-            # -z: retry indefinitely on bad sectors instead of skipping them
-            res = subprocess.run(
-                ["cd-paranoia", "-d", device, "-w", "-z", str(n), str(wav)],
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            if res.returncode != 0 or not wav.exists():
-                sys.exit(f"cd-paranoia failed on track {n}:\n{res.stderr[-2000:]}")
-            if re.search(r"(skip|V|!)\s*$", res.stderr, re.M):
-                print(f"   warning: paranoia reported read problems on track {n}")
+            for attempt in range(1, SECURE_ATTEMPTS + 1):
+                if not (why := rip_track(device, n, sectors, wav, secure=True)):
+                    break
+                print(f"   attempt {attempt} failed ({why}); retrying track {n} from scratch")
+            else:
+                # Every secure run failed: keep the best effort and say so loudly.
+                if why := rip_track(device, n, sectors, wav, secure=False):
+                    sys.exit(f"cd-paranoia could not read track {n}: {why}")
+                print(f"   WARNING: track {n} has sectors that could not be read perfectly")
+                imperfect.append(n)
             futures.append(pool.submit(encode, wav))
         log("Finishing FLAC encodes")
-        return [f.result() for f in futures]
+        flacs = [f.result() for f in futures]
+    if imperfect:
+        print(f"   WARNING: imperfect read on track(s) {', '.join(map(str, imperfect))}: "
+              "listen for clicks or dropouts")
+    return flacs
 
 
 # ---------------------------------------------------------------- beets
@@ -480,7 +513,7 @@ def main() -> None:
     else:
         shutil.rmtree(staging, ignore_errors=True)
         rip_dir.mkdir(parents=True)
-        flacs = rip(device, len(tracks), rip_dir)
+        flacs = rip(device, tracks, rip_dir)
     verify_flacs(flacs)
 
     audio_discs, one_of_many = 0, False
