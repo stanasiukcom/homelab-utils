@@ -872,24 +872,36 @@ def publish(staged_lib: Path, library: Path, replace: bool) -> list[Path]:
     if existing and not replace:
         raise SystemExit(f"{existing[0].parent} already has {len(existing)} of these files; "
                          "re-run with --replace to overwrite")
-    log(f"Copying {len(pairs)} files to {library}")
-    for src, dest in pairs:
+    total = sum(src.stat().st_size for src, _ in pairs)
+    log(f"Copying {len(pairs)} files ({total / 1e6:.0f} MB) to {library}")
+    started = time.monotonic()
+    for i, (src, dest) in enumerate(pairs, 1):
+        size = src.stat().st_size
+        label = f"   {i}/{len(pairs)} {dest.name}"
+        t0 = time.monotonic()
         want = sha256(src)
         part = dest.with_name(f".{dest.name}.part")
         for attempt in range(1, 6):
             try:
+                print(f"\r{label}: copying\033[K", end="", flush=True)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, part)
+                print(f"\r{label}: checking\033[K", end="", flush=True)
                 if sha256(part) == want:
                     part.replace(dest)
                     break
-                print(f"   checksum mismatch on {dest.name} (attempt {attempt})")
+                print(f"\r{label}: checksum mismatch (attempt {attempt})\033[K")
             except OSError as e:
-                print(f"   copy of {dest.name} failed (attempt {attempt}): {e}")
+                print(f"\r{label}: copy failed (attempt {attempt}): {e}\033[K")
             time.sleep(2 * attempt)
         else:
             part.unlink(missing_ok=True)
             raise SystemExit(f"could not copy {src} to the library")
+        secs = max(time.monotonic() - t0, 1e-3)
+        print(f"\r{label} ({size / 1e6:.1f} MB, {size / 1e6 / secs:.1f} MB/s)\033[K")
+    secs = max(time.monotonic() - started, 1e-3)
+    print(f"   {total / 1e6:.0f} MB in {secs:.0f} s ({total / 1e6 / secs:.1f} MB/s, "
+          "including the read-back check)")
     return [dest for _, dest in pairs]
 
 
