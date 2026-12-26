@@ -166,17 +166,26 @@ def mb_disc_id(tracks: list[tuple[int, int]]) -> tuple[str, str]:
     return disc_id, toc
 
 
+MB_PATIENCE_S = 300  # keep asking a busy MusicBrainz for this long before giving up
+
+
 def mb_get(url: str) -> dict:
+    """GET from MusicBrainz, waiting out the 502/503 answers it gives when overloaded."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    for attempt in range(5):
+    deadline = time.monotonic() + MB_PATIENCE_S
+    delay = 2
+    while True:
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
-            if e.code not in (502, 503) or attempt == 4:
+            if e.code not in (502, 503) or time.monotonic() + delay > deadline:
                 raise
-        time.sleep(2 * (attempt + 1))
-    raise RuntimeError("unreachable")
+            if delay == 2:
+                print(f"   MusicBrainz is busy ({e.code}); retrying for up to "
+                      f"{MB_PATIENCE_S // 60} minutes", flush=True)
+        time.sleep(delay)
+        delay = min(delay + 2, 10)
 
 
 def credit(ac: list[dict]) -> str:
@@ -274,21 +283,13 @@ def pretag(flacs: list[Path], rel: dict, disc_id: str,
 
 def lookup_releases(disc_id: str, toc: str) -> list[dict]:
     url = f"{MB_WS}/discid/{disc_id}?toc={toc}&cdstubs=no&inc=artist-credits+recordings&fmt=json"
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    for attempt in range(5):
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return json.load(r).get("releases", [])
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                return []
-            if e.code not in (502, 503) or attempt == 4:
-                print(f"   MusicBrainz lookup failed ({e}); falling back to beets search")
-                return []
-        except urllib.error.URLError as e:
-            print(f"   MusicBrainz unreachable ({e.reason}); falling back to beets search")
-            return []
-        time.sleep(2 * (attempt + 1))
+    try:
+        return mb_get(url).get("releases", [])
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            print(f"   MusicBrainz lookup failed ({e}); falling back to beets search")
+    except urllib.error.URLError as e:
+        print(f"   MusicBrainz unreachable ({e.reason}); falling back to beets search")
     return []
 
 
