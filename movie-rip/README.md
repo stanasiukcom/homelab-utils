@@ -45,8 +45,12 @@ macOS:
 brew install handbrake ffmpeg
 ```
 
-MakeMKV comes from <https://www.makemkv.com> (Homebrew's cask is disabled). DVDs are free;
-Blu-rays need a key: the free beta key from the MakeMKV forum, renewed every few months.
+MakeMKV comes from <https://www.makemkv.com> (Homebrew's cask is disabled). DVDs are free.
+Blu-rays work during a 30-day trial; after that they need a registration key, a one-time
+purchase valid for all versions, or the free beta key posted on the MakeMKV forum, which has
+to be replaced when it expires. Enter either in the MakeMKV app under Help → Register;
+`makemkvcon` uses the same settings. Without a key, each MakeMKV version also stops working
+about 60 days after its release, so keep it updated.
 
 Get a free TMDb API key at <https://www.themoviedb.org/settings/api>; either the v3
 "API key" or the v4 "read access token" works.

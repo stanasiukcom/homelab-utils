@@ -141,8 +141,9 @@ class Title:
 @dataclass
 class Disc:
     index: int
-    label: str
+    label: str                 # volume label, e.g. HEAT_D1
     kind: str = ""
+    name: str = ""             # title from the disc's own metadata (Blu-ray), if any
     titles: list[Title] = field(default_factory=list)
 
 
@@ -232,7 +233,8 @@ def scan_disc(makemkv: str, disc: Disc, min_minutes: int) -> None:
     lines = res.stdout.splitlines()
     cinfo, disc.titles = parse_info(lines)
     disc.kind = cinfo.get(1, "")
-    disc.label = cinfo.get(32) or cinfo.get(2) or disc.label
+    disc.label = cinfo.get(32) or disc.label
+    disc.name = cinfo.get(2, "")
     if not disc.titles:
         msgs = robot_msgs(lines)
         sys.exit("MakeMKV found no titles on the disc:\n" + "\n".join(msgs[-8:]))
@@ -610,6 +612,7 @@ def main() -> None:
 
     # 1. what is on the disc
     disc = title = None
+    suggestion = ""
     if args.from_mkv:
         if not args.from_mkv.is_file():
             sys.exit(f"{args.from_mkv} not found")
@@ -619,10 +622,15 @@ def main() -> None:
         scan_disc(makemkv, disc, args.min_minutes)
         title = pick_title(disc, args.title_id, not args.yes)
         hint = disc.label
+        # Blu-rays often carry a readable title ("Heat") next to the label ("HEAT_D1");
+        # offer it as the default answer, but not when it is just the label again
+        if re.search(r"[a-z]", disc.name) and disc.name != disc.label:
+            suggestion = disc.name
         print(f"   main feature: {title.describe()}")
 
     # 2. which movie it is: the last step that needs you
-    query = args.title or (None if args.tmdb_id else ask(f"Movie title (disc: {hint})?"))
+    query = args.title or (None if args.tmdb_id
+                           else ask(f"Movie title (disc: {hint})?", suggestion))
     if not query and not args.tmdb_id:
         sys.exit("No title given")
     log("Looking up the movie on TMDb")
