@@ -528,40 +528,103 @@ def write_metadata(movie: dict, folder: Path, name: str) -> None:
 # ---------------------------------------------------------------- publish
 
 
-def sha256(path: Path) -> str:
-    h = hashlib.sha256()
+def duration(seconds: float) -> str:
+    seconds = int(seconds)
+    if seconds < 90:
+        return f"{seconds} s"
+    if seconds < 5400:
+        return f"{round(seconds / 60)} min"
+    return f"{seconds // 3600} h {round(seconds % 3600 / 60)} min"
+
+
+def size(n: float) -> str:
+    for unit, scale in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if n >= scale:
+            return f"{n / scale:.1f} {unit}"
+    return f"{n:.0f} B"
+
+
+class Progress:
+    """One self-updating line: '   1/5 Heat (1995).mkv: copying 37% of 8.2 GB, 1.1 MB/s, 2 h left'."""
+
+    def __init__(self, label: str, total: int, stage: str):
+        self.label, self.total, self.stage = label, max(total, 1), stage
+        self.started = self.shown = time.monotonic()
+
+    def __call__(self, done: int) -> None:
+        now = time.monotonic()
+        if now - self.shown < 1 and done < self.total:
+            return
+        self.shown = now
+        rate = done / max(now - self.started, 1e-3)
+        left = f", {duration((self.total - done) / rate)} left" if 0 < rate and done < self.total else ""
+        print(f"\r{self.label}: {self.stage} {100 * done / self.total:.0f}% of "
+              f"{size(self.total)}, {size(rate)}/s{left}\033[K", end="", flush=True)
+
+
+CHUNK = 1 << 23   # 8 MB
+
+
+def sha256(path: Path, progress: Progress | None = None) -> str:
+    h, done = hashlib.sha256(), 0
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 22), b""):
+        for chunk in iter(lambda: f.read(CHUNK), b""):
             h.update(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done)
     return h.hexdigest()
 
 
+def copy_file(src: Path, dest: Path, progress: Progress) -> None:
+    done = 0
+    with open(src, "rb") as fin, open(dest, "wb") as fout:
+        for chunk in iter(lambda: fin.read(CHUNK), b""):
+            fout.write(chunk)
+            done += len(chunk)
+            progress(done)
+
+
 def publish(folder: Path, library: Path, replace: bool) -> Path:
-    """Copy the finished movie folder to the library, checksum-verified, retrying flaky writes."""
+    """Copy the finished movie folder to the library, checksum-verified, retrying flaky writes.
+
+    A movie is gigabytes, so progress is shown within each file: copying, then reading the
+    copy back for the checksum (over a slow share that takes about as long again).
+    """
     dest_dir = library / folder.name
     if dest_dir.exists() and any(dest_dir.iterdir()) and not replace:
         sys.exit(f"{dest_dir} already exists; re-run with --replace to overwrite "
                  f"(the finished files are kept in {folder})")
     files = sorted(p for p in folder.iterdir() if p.is_file())
-    log(f"Copying {len(files)} files to {dest_dir}")
-    for src in files:
+    total = sum(f.stat().st_size for f in files)
+    log(f"Copying {len(files)} files ({size(total)}) to {dest_dir}")
+    started = time.monotonic()
+    for i, src in enumerate(files, 1):
         dest = dest_dir / src.name
-        want = sha256(src)
+        nbytes = src.stat().st_size
+        label = f"   {i}/{len(files)} {src.name}"
+        t0 = time.monotonic()
+        want = sha256(src, Progress(label, nbytes, "preparing"))
         part = dest.with_name(f".{dest.name}.part")
         for attempt in range(1, 6):
             try:
                 dest_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, part)
-                if sha256(part) == want:
+                copy_file(src, part, Progress(label, nbytes, "copying"))
+                if sha256(part, Progress(label, nbytes, "checking")) == want:
                     part.replace(dest)
                     break
-                print(f"   checksum mismatch on {dest.name} (attempt {attempt})")
+                print(f"\r{label}: checksum mismatch (attempt {attempt})\033[K")
             except OSError as e:
-                print(f"   copy of {dest.name} failed (attempt {attempt}): {e}")
+                print(f"\r{label}: copy failed (attempt {attempt}): {e}\033[K")
             time.sleep(2 * attempt)
         else:
             part.unlink(missing_ok=True)
             sys.exit(f"could not copy {src} to the library (finished files kept in {folder})")
+        secs = max(time.monotonic() - t0, 1e-3)
+        print(f"\r{label} ({size(nbytes)} in {duration(secs)}, {size(nbytes / secs)}/s)\033[K")
+    secs = max(time.monotonic() - started, 1e-3)
+    print(f"   {size(total)} in {duration(secs)} ({size(total / secs)}/s, "
+          "including the read-back check)")
     return dest_dir
 
 
