@@ -232,7 +232,11 @@ def rank_releases(releases: list[dict], disc_id: str,
 VIDEO_MEDIA = {"DVD", "DVD-Video", "Blu-ray", "HD-DVD", "VHS", "VCD", "SVCD"}
 
 
-def pretag(flacs: list[Path], release_id: str, disc_id: str,
+def fetch_release(release_id: str) -> dict:
+    return mb_get(f"{MB_WS}/release/{release_id}?inc=recordings+artist-credits+discids&fmt=json")
+
+
+def pretag(flacs: list[Path], rel: dict, disc_id: str,
            tracks: list[tuple[int, int]]) -> tuple[int, bool]:
     """Write basic tags from the matched release.
 
@@ -241,7 +245,6 @@ def pretag(flacs: list[Path], release_id: str, disc_id: str,
     Returns the number of audio discs in the release (0: unknown) and whether this disc is
     reliably one of several of them.
     """
-    rel = mb_get(f"{MB_WS}/release/{release_id}?inc=recordings+artist-credits+discids&fmt=json")
     medium, diff = pick_medium(rel, disc_id, tracks)
     if not medium:
         print("   could not find the matching medium; leaving files untagged for beets")
@@ -265,7 +268,7 @@ def pretag(flacs: list[Path], release_id: str, disc_id: str,
         cmd += [f"--set-tag={k}={v}" for k, v in tags.items()]
         run([*cmd, str(flac)])
     disc = f" (disc {medium.get('position', 1)} of {len(audio_discs)})" if len(audio_discs) > 1 else ""
-    log(f"Pre-tagged {len(flacs)} files from {rel['title']}{disc} [{release_id}]")
+    log(f"Pre-tagged {len(flacs)} files from {rel['title']}{disc} [{rel['id']}]")
     return len(audio_discs), fits and len(audio_discs) > 1
 
 
@@ -487,7 +490,7 @@ def main() -> None:
     disc_id, toc = mb_disc_id(tracks)
     log(f"{len(tracks)} tracks, MusicBrainz disc ID {disc_id}")
 
-    release_ids = args.release
+    release_ids, releases = args.release, []
     if not release_ids:
         releases = rank_releases(lookup_releases(disc_id, toc), disc_id, tracks)
         for rel in releases:
@@ -519,7 +522,10 @@ def main() -> None:
     audio_discs, one_of_many = 0, False
     if release_ids:
         try:
-            audio_discs, one_of_many = pretag(flacs, release_ids[0], disc_id, tracks)
+            # the disc ID lookup already returned the full release; asking MusicBrainz for it
+            # again only adds a request that can fail (it answers 503 when busy)
+            rel = releases[0] if releases else fetch_release(release_ids[0])
+            audio_discs, one_of_many = pretag(flacs, rel, disc_id, tracks)
         except (urllib.error.URLError, KeyError) as e:
             print(f"   pre-tagging failed ({e}); beets will match on its own")
     beets_import(rip_dir, staged_lib, staging / "beets.db", args.library,
