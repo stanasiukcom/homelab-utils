@@ -308,6 +308,40 @@ def lookup_releases(disc_id: str, toc: str) -> list[dict]:
     return []
 
 
+def releases_in_library(library: Path, releases: list[dict]) -> set[str]:
+    """IDs of these candidate releases that other discs in the library are tagged with.
+
+    Discs of one set are looked up separately, and when several releases fit equally
+    (pressings with different catalog numbers) each disc could get a different one; a
+    media server may then show the discs as separate albums. Only the artist's folder and
+    album folders named like the release are looked at, so this stays quick on a share.
+    """
+    def key(text: str) -> str:                  # "AC/DC" and the folder "AC_DC" compare equal
+        return re.sub(r"[\W_]+", "", text.casefold())
+
+    wanted = {r["id"] for r in releases}
+    artists = {key(credit(r.get("artist-credit", []))) for r in releases}
+    titles = {key(r.get("title", "")) for r in releases}
+    found: set[str] = set()
+    try:
+        for artist_dir in library.iterdir():
+            if key(artist_dir.name) not in artists or not artist_dir.is_dir():
+                continue
+            for album in artist_dir.iterdir():
+                if not any(key(album.name).startswith(t) for t in titles if t) or not album.is_dir():
+                    continue
+                for folder in [album, *(d for d in album.iterdir() if d.is_dir())]:
+                    flac = next(folder.glob("*.flac"), None)
+                    if not flac:
+                        continue
+                    out = subprocess.run(["metaflac", "--show-tag=MUSICBRAINZ_ALBUMID", str(flac)],
+                                         capture_output=True, text=True).stdout
+                    found.update(v for v in re.findall(r"=(\S+)", out) if v in wanted)
+    except OSError:
+        pass                                     # share not mounted yet: nothing to match
+    return found
+
+
 def describe(rel: dict) -> str:
     artist = "".join(
         c.get("name", "") + c.get("joinphrase", "") for c in rel.get("artist-credit", [])
@@ -920,6 +954,12 @@ def main() -> None:
         release_ids = [r["id"] for r in releases]
         if not releases:
             print("   no disc-ID match; beets will search by track lengths/names")
+        elif have := releases_in_library(args.library, releases):
+            # another disc of this set is already filed: tag this one from the same release
+            releases = [r for r in releases if r["id"] in have] + \
+                       [r for r in releases if r["id"] not in have]
+            release_ids = [releases[0]["id"]]
+            print(f"   using {releases[0]['id']}: other discs of it are already in the library")
 
     # Everything up to the final copy happens on local disk; the share is only written once.
     staging = STAGING_ROOT / disc_id
@@ -940,6 +980,10 @@ def main() -> None:
         rip_dir.mkdir(parents=True)
         flacs = [Path(shutil.move(f, rip_dir / f.name)) for f in sources]
         held.rmdir()
+        # start from untagged files, as after a rip: a release ID already in the tags makes
+        # beets refuse any other release in quiet mode, which is the point of re-tagging
+        for f in flacs:
+            run(["metaflac", "--remove-all-tags", str(f)])
     else:
         # keep what a previous run of this disc finished (whole tracks, a complete full-disc
         # read); drop half-written files and the old tagging attempt

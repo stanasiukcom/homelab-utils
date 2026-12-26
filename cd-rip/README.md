@@ -8,7 +8,9 @@ and move it into a music library as:
 ```
 
 Each disc of a multi-disc release gets its own folder, `CD<N>` plus the disc title if it has
-one (`Trzy dekady (2016)/CD2 - Elektrycznie/...`); a CD+DVD release counts as a single CD.
+one (`Trzy dekady (2016)/CD2 - Elektrycznie/...`); a CD+DVD release counts as a single CD. When several
+releases fit a disc equally (pressings with different catalog numbers), the one the set's
+other discs in the library are tagged with is used, so a media server sees one album.
 
 Runs on macOS, Windows and Linux. On macOS the disc is found with `drutil` and the share is
 mounted with `osascript`; on Windows the drive letter comes from PowerShell and the library can
